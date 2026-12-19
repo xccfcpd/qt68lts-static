@@ -66,7 +66,7 @@ jobs:
       run: |
         New-Item -ItemType Directory -Force -Path "$env:QT_ROOT\ninja" | Out-Null
         curl.exe -L -f --retry 3 -o ninja.zip https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip
-        unzip -q -o ninja.zip -d "$env:QT_ROOT\ninja"
+        7z x ninja.zip "-o$env:QT_ROOT\ninja" -y | Out-Null
 
     # 安装 MinGW-lite 14.4.0 UCRT(64-ucrt 档：ucrt + posix + seh)
     - name: Setup MinGW 14.4.0
@@ -130,7 +130,7 @@ jobs:
         if ($actual -ne $expected) { throw "Qt 源码包 SHA256 校验失败：实际 $actual，期望 $expected" }
         Write-Host "Qt 源码包 SHA256 校验通过"
 
-        unzip -q -o $zip -d $srcRoot
+        7z x $zip "-o$srcRoot" -y | Out-Null
 
         # 动态探测解压后的源码顶层目录，交给 cmd
         $src = Get-ChildItem -Directory -Path $srcRoot |
