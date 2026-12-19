@@ -12,7 +12,12 @@ IF NOT DEFINED QT_ROOT SET QT_ROOT=D:\a\QtBuild
 :: 自动解析 Qt 6.8 LTS 最新 patch（与 workflow 的 Resolve Qt version 步骤逻辑一致）
 IF NOT DEFINED QT_VERSION (
   IF EXIST "%TEMP%\qt-version.txt" del /q "%TEMP%\qt-version.txt" 2>nul
-  powershell -NoProfile -Command "$p = Join-Path $env:TEMP 'qt-6.8-index.html'; curl.exe -L -f --retry 3 -sS -o $p 'https://download.qt.io/archive/qt/6.8/' 2>$null; $m = [regex]::Matches((Get-Content $p -Raw), '6\.8\.\d+') | ForEach-Object { $_.Value } | Sort-Object -Unique; ($m | Sort-Object { [version]$_ } | Select-Object -Last 1) | Set-Content -Path (Join-Path $env:TEMP 'qt-version.txt') -Encoding ascii"
+  powershell -NoProfile -Command "try { $p = Join-Path $env:TEMP 'qt-6.8-index.html'; curl.exe -L -f --retry 3 -sS -o $p 'https://download.qt.io/archive/qt/6.8/' 2>$null; if ($LASTEXITCODE -ne 0 -or -not (Test-Path $p)) { throw 'download failed' }; $m = [regex]::Matches((Get-Content $p -Raw), '6\.8\.\d+') | ForEach-Object { $_.Value } | Sort-Object -Unique; if (-not $m) { throw 'no version found' }; ($m | Sort-Object { [version]$_ } | Select-Object -Last 1) | Set-Content -Path (Join-Path $env:TEMP 'qt-version.txt') -Encoding ascii } catch { Write-Error $_; exit 1 }"
+  IF ERRORLEVEL 1 (
+    echo ERROR: failed to auto-resolve latest Qt 6.8.x version.
+    echo Please set it manually, e.g.: set QT_VERSION=6.8.6
+    EXIT /B 1
+  )
   IF EXIST "%TEMP%\qt-version.txt" SET /P QT_VERSION=<"%TEMP%\qt-version.txt"
   IF EXIST "%TEMP%\qt-version.txt" del /q "%TEMP%\qt-version.txt" 2>nul
 )
@@ -92,7 +97,7 @@ if errorlevel 1 (echo configure FAILED & EXIT /B 1)
 
 :: 编译、安装
 cmake --build . --parallel || (echo build FAILED & EXIT /B 1)
-ninja install || (echo install FAILED & EXIT /B 1)
+cmake --install . || (echo install FAILED & EXIT /B 1)
 
 ::复制qt.conf（/y：重复运行时覆盖已存在的文件，避免交互式询问卡住）
 copy /y "%~dp0qt.conf" "%INSTALL_DIR%\bin"
