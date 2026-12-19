@@ -2,18 +2,42 @@
 @cd /d "%~dp0"
 
 :: 由 workflow 注入（自动解析 6.8 LTS 最新 patch），也可本地手工设置后直接运行
-:: QT_VERSION  : 构建的 Qt 版本（本地默认 6.8.5；CI 由 Resolve Qt version 步骤注入）
+:: QT_VERSION  : 构建的 Qt 版本；未设置时自动解析 Qt 官方 6.8 LTS 最新 patch
 :: QT_SRC_DIR  : 解压后的源码顶层目录名（6.8.4 起为 qt-everywhere-opensource-src-<版本>）
-:: MINGW_BIN   : mingw-lite 14.4.0 的 bin 目录
+:: MINGW_BIN   : mingw-lite 的 bin 目录（CI 由 Setup MinGW 递归探测后注入）
+:: MINGW_ID    : mingw-lite 包标识（CI 从 Release 资产名派生，如 mingw64-ucrt-14.4.0-r1.1）
 :: QT_ROOT     : 构建根目录
-IF NOT DEFINED QT_VERSION SET QT_VERSION=6.8.5
 IF NOT DEFINED QT_ROOT SET QT_ROOT=D:\a\QtBuild
-IF NOT DEFINED QT_SRC_DIR SET QT_SRC_DIR=qt-everywhere-opensource-src-%QT_VERSION%
-:: mingw-lite 14.4-v1.1 的 7z 包内层级为 mingw64-ucrt-14\bin（CI 上由 workflow 递归探测后覆盖）
-IF NOT DEFINED MINGW_BIN SET MINGW_BIN=%QT_ROOT%\Tools\mingw1440_64\mingw64-ucrt-14\bin
 
-:: 设置编译器代号（影响 build / install 目录与产物命名）
-SET MinGW_VERSION=mingw1440_64_UCRT
+:: 自动解析 Qt 6.8 LTS 最新 patch（与 workflow 的 Resolve Qt version 步骤逻辑一致）
+IF NOT DEFINED QT_VERSION (
+  IF EXIST "%TEMP%\qt-version.txt" del /q "%TEMP%\qt-version.txt" 2>nul
+  powershell -NoProfile -Command "$p = Join-Path $env:TEMP 'qt-6.8-index.html'; curl.exe -L -f --retry 3 -sS -o $p 'https://download.qt.io/archive/qt/6.8/' 2>$null; $m = [regex]::Matches((Get-Content $p -Raw), '6\.8\.\d+') | ForEach-Object { $_.Value } | Sort-Object -Unique; ($m | Sort-Object { [version]$_ } | Select-Object -Last 1) | Set-Content -Path (Join-Path $env:TEMP 'qt-version.txt') -Encoding ascii"
+  IF EXIST "%TEMP%\qt-version.txt" SET /P QT_VERSION=<"%TEMP%\qt-version.txt"
+  IF EXIST "%TEMP%\qt-version.txt" del /q "%TEMP%\qt-version.txt" 2>nul
+)
+IF NOT DEFINED QT_VERSION (
+  echo ERROR: QT_VERSION is not set and auto-resolve from https://download.qt.io/archive/qt/6.8/ failed.
+  echo Please set it manually, e.g.: set QT_VERSION=6.8.6
+  EXIT /B 1
+)
+
+IF NOT DEFINED QT_SRC_DIR SET QT_SRC_DIR=qt-everywhere-opensource-src-%QT_VERSION%
+
+:: 本地运行时必须显式提供 MINGW_BIN 与 MINGW_ID（CI 会注入）
+IF NOT DEFINED MINGW_BIN (
+  echo ERROR: MINGW_BIN is not set. Point it to the mingw-lite bin directory, e.g.:
+  echo   set MINGW_BIN=D:\a\QtBuild\Tools\mingw64-ucrt-14.4.0-r1.1\mingw64-ucrt-14\bin
+  EXIT /B 1
+)
+IF NOT DEFINED MINGW_ID (
+  echo ERROR: MINGW_ID is not set. Use the mingw-lite asset id, e.g.:
+  echo   set MINGW_ID=mingw64-ucrt-14.4.0-r1.1
+  EXIT /B 1
+)
+
+:: 设置编译器代号（影响 build / install 目录与产物命名），跟随 MINGW_ID
+SET MinGW_VERSION=%MINGW_ID%
 
 :: 设置编译器、Ninja（Qt 6.8 构建不需要 Perl）
 :: 注意：不要把任何 Strawberry\c\bin 加进 PATH，它带 pg_config.exe/cmake.exe/libpq.a，
