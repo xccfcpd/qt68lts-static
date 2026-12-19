@@ -1,10 +1,16 @@
-name: build_Qt6.8_MinGW1440_64
+name: Build Qt 6.8 LTS static (MinGW UCRT)
+run-name: Build Qt 6.8 LTS static [${{ inputs.qt_version || 'latest' }} / ${{ inputs.mingw_tag || 'latest' }}]
 
 on:
   workflow_dispatch:
     inputs:
       qt_version:
         description: 'latest = 自动取 6.8 LTS 最新 patch；也可填 6.8.x 复现指定版本'
+        required: false
+        default: 'latest'
+        type: string
+      mingw_tag:
+        description: 'latest = 自动取 mingw-lite 最新 release；也可填具体 tag 回退'
         required: false
         default: 'latest'
         type: string
@@ -18,7 +24,6 @@ jobs:
     timeout-minutes: 360
 
     env:
-      FILE_NAME: static-Release_mingw1440_64_UCRT
       QT_ROOT: D:\a\QtBuild
 
     steps:
@@ -68,19 +73,112 @@ jobs:
         curl.exe -L -f --retry 3 -o ninja.zip https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip
         7z x ninja.zip "-o$env:QT_ROOT\ninja" -y | Out-Null
 
-    # 安装 MinGW-lite 14.4.0 UCRT(64-ucrt 档：ucrt + posix + seh)
-    - name: Setup MinGW 14.4.0
+    # 解析 mingw-lite release：latest 或指定 tag，筛选 mingw64-ucrt-*.7z 资产
+    # 动态派生 MINGW_ID（资产名去 .7z）与 FILE_NAME（static-Release_<MINGW_ID>）
+    - name: Resolve MinGW release
+      id: resolve-mingw
+      shell: pwsh
+      env:
+        REQUESTED_MINGW: ${{ inputs.mingw_tag }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        $requested = if ($env:REQUESTED_MINGW) { $env:REQUESTED_MINGW.Trim() } else { 'latest' }
+        $headers = @{
+          'User-Agent'    = 'github-actions'
+          'Authorization' = "Bearer $env:GH_TOKEN"
+        }
+
+        if ($requested -eq 'latest') {
+          $api = 'https://api.github.com/repos/xccfcpd/mingw-lite/releases/latest'
+        } else {
+          $api = "https://api.github.com/repos/xccfcpd/mingw-lite/releases/tags/$requested"
+        }
+
+        try {
+          $release = Invoke-RestMethod -Uri $api -Headers $headers
+        } catch {
+          throw "获取 mingw-lite release 失败（requested: $requested）：$($_.Exception.Message)"
+        }
+
+        $tag = $release.tag_name
+        $asset = $release.assets | Where-Object { $_.name -like 'mingw64-ucrt-*.7z' } | Select-Object -First 1
+        if (-not $asset) {
+          throw "Release $tag 中未找到 mingw64-ucrt-*.7z 资产"
+        }
+
+        $mingwId = $asset.name -replace '\.7z$', ''
+        if ($mingwId -notmatch '^[A-Za-z0-9._-]+$') {
+          throw "派生出的 MINGW_ID 含非法字符: $mingwId"
+        }
+        $fileName = "static-Release_$mingwId"
+
+        $shaAsset = $release.assets | Where-Object { $_.name -eq "$($asset.name).sha256" } | Select-Object -First 1
+        $shaUrl = if ($shaAsset) { $shaAsset.browser_download_url } else { '' }
+
+        Write-Host "MinGW release tag: $tag (requested: $requested)"
+        Write-Host "Asset: $($asset.name) ($([math]::Round($asset.size / 1MB, 1)) MB)"
+        Write-Host "MINGW_ID : $mingwId"
+        Write-Host "FILE_NAME: $fileName"
+        Write-Host "SHA256 URL: $(if ($shaUrl) { $shaUrl } else { '(上游未提供)' })"
+
+        "tag=$tag"                                  | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "mingw_id=$mingwId"                         | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "file_name=$fileName"                       | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "asset_name=$($asset.name)"                 | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "asset_url=$($asset.browser_download_url)"  | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "sha_url=$shaUrl"                           | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+        # 写入 GITHUB_ENV，供后续 step 的 $env: 使用（含 cmd 脚本）
+        "MINGW_ID=$mingwId"                         | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "MINGW_TAG=$tag"                            | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "FILE_NAME=$fileName"                       | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+    # 安装 MinGW（动态版本；优先用上游 .sha256 校验，缺失时用体积检查兜底）
+    - name: Setup MinGW
       shell: pwsh
       run: |
         New-Item -ItemType Directory -Force -Path $env:QT_ROOT | Out-Null
-        $pkg = "$env:QT_ROOT\mingw64-ucrt-14.4.0-r1.1.7z"
-        $url = 'https://github.com/xccfcpd/mingw-lite/releases/download/14.4-v1.1/mingw64-ucrt-14.4.0-r1.1.7z'
-        curl.exe -L -f --retry 3 -o $pkg $url
-        $hash = (Get-FileHash $pkg -Algorithm SHA256).Hash.ToLower()
-        if ($hash -ne '057e2248c5758a58d3699e8d3e516c21447500c8931693cbb7f6a481b6f0ed17') {
-          throw "MinGW 包 SHA256 不匹配: $hash"
+
+        $assetName = "${{ steps.resolve-mingw.outputs.asset_name }}"
+        $assetUrl  = "${{ steps.resolve-mingw.outputs.asset_url }}"
+        $shaUrl    = "${{ steps.resolve-mingw.outputs.sha_url }}"
+
+        $pkg = Join-Path $env:QT_ROOT $assetName
+        curl.exe -L -f --retry 3 -o $pkg $assetUrl
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $pkg)) {
+          throw "MinGW 包下载失败: $assetUrl"
         }
-        $tools = "$env:QT_ROOT\Tools\mingw1440_64"
+
+        if ($shaUrl) {
+          $shaFile = "$pkg.sha256"
+          curl.exe -L -f --retry 3 -sS -o $shaFile $shaUrl
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $shaFile)) {
+            throw "MinGW SHA256 文件下载失败: $shaUrl"
+          }
+          $parts = ((Get-Content $shaFile -Raw).Trim() -split '\s+')
+          $expected = $parts[0].ToLower()
+          if ($expected -notmatch '^[0-9a-f]{64}$') {
+            throw "MinGW .sha256 格式异常: $expected"
+          }
+          $actual = (Get-FileHash $pkg -Algorithm SHA256).Hash.ToLower()
+          Write-Host "expected SHA256: $expected"
+          Write-Host "actual SHA256  : $actual"
+          if ($actual -ne $expected) {
+            throw "MinGW 包 SHA256 校验失败：实际 $actual，期望 $expected"
+          }
+          Write-Host "SHA256 校验通过（来自上游 .sha256）"
+        } else {
+          $sizeMB = (Get-Item $pkg).Length / 1MB
+          if ($sizeMB -lt 20) {
+            throw "MinGW 包体积异常（$([math]::Round($sizeMB,1)) MB），可能下载不完整"
+          }
+          Write-Warning "上游未提供 .sha256 文件，已通过体积检查（$([math]::Round($sizeMB,1)) MB）"
+        }
+
+        # 工具目录跟随 MINGW_ID，不再写死 mingw1440_64
+        $tools = "$env:QT_ROOT\Tools\$env:MINGW_ID"
+        if (Test-Path $tools) { Remove-Item $tools -Recurse -Force -ErrorAction SilentlyContinue }
+        New-Item -ItemType Directory -Force -Path $tools | Out-Null
         7z x $pkg "-o$tools" -y | Out-Null
 
         # 不假设 7z 包内层级，递归定位 gcc.exe 所在 bin 目录
@@ -149,7 +247,7 @@ jobs:
         QT_VERSION: ${{ steps.resolve.outputs.qt_version }}
       run: |
         $artifact = "Qt_$env:QT_VERSION-$env:FILE_NAME.7z"
-        $install = "$env:QT_ROOT\Qt\$env:QT_VERSION-static\mingw1440_64_UCRT"
+        $install = "$env:QT_ROOT\Qt\$env:QT_VERSION-static\$env:MINGW_ID"
         if (-not (Test-Path "$install\bin\moc.exe") -or -not (Test-Path "$install\lib\cmake\Qt6\Qt6Config.cmake")) {
           throw "安装目录缺少 moc.exe 或 Qt6Config.cmake，编译可能未成功"
         }
@@ -161,22 +259,22 @@ jobs:
     - name: Upload artifact
       uses: actions/upload-artifact@v7
       with:
-        name: Qt_${{ steps.resolve.outputs.qt_version }}-${{ env.FILE_NAME }}
+        name: Qt_${{ steps.resolve.outputs.qt_version }}-${{ steps.resolve-mingw.outputs.file_name }}
         path: |
-          Qt_${{ steps.resolve.outputs.qt_version }}-${{ env.FILE_NAME }}.7z
-          Qt_${{ steps.resolve.outputs.qt_version }}-${{ env.FILE_NAME }}.7z.sha256
+          Qt_${{ steps.resolve.outputs.qt_version }}-${{ steps.resolve-mingw.outputs.file_name }}.7z
+          Qt_${{ steps.resolve.outputs.qt_version }}-${{ steps.resolve-mingw.outputs.file_name }}.7z.sha256
 
     # 发布到 GitHub Release
     - name: Publish GitHub Release
       uses: softprops/action-gh-release@v3
       with:
-        tag_name: Qt_${{ steps.resolve.outputs.qt_version }}-${{ env.FILE_NAME }}
-        name: Qt ${{ steps.resolve.outputs.qt_version }} static MinGW 14.4.0 UCRT
+        tag_name: Qt_${{ steps.resolve.outputs.qt_version }}-${{ steps.resolve-mingw.outputs.file_name }}
+        name: Qt ${{ steps.resolve.outputs.qt_version }} static MinGW ${{ steps.resolve-mingw.outputs.tag }} UCRT
         body: |
           Qt ${{ steps.resolve.outputs.qt_version }} 静态 Release 版本，Windows x86_64
-          编译器：mingw-lite 14.4.0-r1.1（64-ucrt，posix/seh，UCRT）
+          MinGW：mingw-lite ${{ steps.resolve-mingw.outputs.tag }}（${{ steps.resolve-mingw.outputs.mingw_id }}，posix/seh，UCRT）
           源码：https://download.qt.io/archive/qt/6.8/${{ steps.resolve.outputs.qt_version }}/
           源码包 SHA256 已按 Qt 官方 .sha256 校验
         files: |
-          Qt_${{ steps.resolve.outputs.qt_version }}-${{ env.FILE_NAME }}.7z
-          Qt_${{ steps.resolve.outputs.qt_version }}-${{ env.FILE_NAME }}.7z.sha256
+          Qt_${{ steps.resolve.outputs.qt_version }}-${{ steps.resolve-mingw.outputs.file_name }}.7z
+          Qt_${{ steps.resolve.outputs.qt_version }}-${{ steps.resolve-mingw.outputs.file_name }}.7z.sha256
