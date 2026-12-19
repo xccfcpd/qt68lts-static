@@ -71,10 +71,11 @@ jobs:
       run: |
         New-Item -ItemType Directory -Force -Path "$env:QT_ROOT\ninja" | Out-Null
         curl.exe -L -f --retry 3 -o ninja.zip https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip
-        7z x ninja.zip "-o$env:QT_ROOT\ninja" -y | Out-Null
+        7z x ninja.zip "-o$env:QT_ROOT\ninja" -y -mmt=on | Out-Null
 
     # 解析 mingw-lite release：latest 或指定 tag，筛选 mingw64-ucrt-*.7z 资产
     # 动态派生 MINGW_ID（资产名去 .7z）与 FILE_NAME（static-Release_<MINGW_ID>）
+    # 优先使用 GitHub Release asset 的 digest（sha256:<hex>），无则回退独立 .sha256 资产
     - name: Resolve MinGW release
       id: resolve-mingw
       shell: pwsh
@@ -112,14 +113,27 @@ jobs:
         }
         $fileName = "static-Release_$mingwId"
 
-        $shaAsset = $release.assets | Where-Object { $_.name -eq "$($asset.name).sha256" } | Select-Object -First 1
-        $shaUrl = if ($shaAsset) { $shaAsset.browser_download_url } else { '' }
+        # 优先用 GitHub Release asset 的 digest（sha256:<hex>）
+        $expectedSha = ''
+        if ($asset.PSObject.Properties.Name -contains 'digest' -and $asset.digest) {
+          $digest = "$($asset.digest)"
+          if ($digest -match '^sha256:([0-9a-fA-F]{64})$') {
+            $expectedSha = $Matches[1].ToLower()
+          }
+        }
+
+        # 没有 digest 时回退到独立 .sha256 资产
+        $shaUrl = ''
+        if (-not $expectedSha) {
+          $shaAsset = $release.assets | Where-Object { $_.name -eq "$($asset.name).sha256" } | Select-Object -First 1
+          if ($shaAsset) { $shaUrl = $shaAsset.browser_download_url }
+        }
 
         Write-Host "MinGW release tag: $tag (requested: $requested)"
         Write-Host "Asset: $($asset.name) ($([math]::Round($asset.size / 1MB, 1)) MB)"
         Write-Host "MINGW_ID : $mingwId"
         Write-Host "FILE_NAME: $fileName"
-        Write-Host "SHA256 URL: $(if ($shaUrl) { $shaUrl } else { '(上游未提供)' })"
+        Write-Host "Expected SHA256: $(if ($expectedSha) { $expectedSha } elseif ($shaUrl) { "(from $shaUrl)" } else { '(未提供)' })"
 
         "tag=$tag"                                  | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
         "mingw_id=$mingwId"                         | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
@@ -127,21 +141,23 @@ jobs:
         "asset_name=$($asset.name)"                 | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
         "asset_url=$($asset.browser_download_url)"  | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
         "sha_url=$shaUrl"                           | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "expected_sha=$expectedSha"                 | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
         # 写入 GITHUB_ENV，供后续 step 的 $env: 使用（含 cmd 脚本）
         "MINGW_ID=$mingwId"                         | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
         "MINGW_TAG=$tag"                            | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
         "FILE_NAME=$fileName"                       | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-    # 安装 MinGW（动态版本；优先用上游 .sha256 校验，缺失时用体积检查兜底）
+    # 安装 MinGW（动态版本；优先 Release digest，其次 .sha256 资产，最后体积兜底）
     - name: Setup MinGW
       shell: pwsh
       run: |
         New-Item -ItemType Directory -Force -Path $env:QT_ROOT | Out-Null
 
-        $assetName = "${{ steps.resolve-mingw.outputs.asset_name }}"
-        $assetUrl  = "${{ steps.resolve-mingw.outputs.asset_url }}"
-        $shaUrl    = "${{ steps.resolve-mingw.outputs.sha_url }}"
+        $assetName   = "${{ steps.resolve-mingw.outputs.asset_name }}"
+        $assetUrl    = "${{ steps.resolve-mingw.outputs.asset_url }}"
+        $shaUrl      = "${{ steps.resolve-mingw.outputs.sha_url }}"
+        $expectedSha = "${{ steps.resolve-mingw.outputs.expected_sha }}"
 
         $pkg = Join-Path $env:QT_ROOT $assetName
         curl.exe -L -f --retry 3 -o $pkg $assetUrl
@@ -149,7 +165,15 @@ jobs:
           throw "MinGW 包下载失败: $assetUrl"
         }
 
-        if ($shaUrl) {
+        if ($expectedSha) {
+          $actual = (Get-FileHash $pkg -Algorithm SHA256).Hash.ToLower()
+          Write-Host "expected SHA256: $expectedSha"
+          Write-Host "actual SHA256  : $actual"
+          if ($actual -ne $expectedSha) {
+            throw "MinGW 包 SHA256 校验失败：实际 $actual，期望 $expectedSha"
+          }
+          Write-Host "SHA256 校验通过（来自 GitHub Release asset digest）"
+        } elseif ($shaUrl) {
           $shaFile = "$pkg.sha256"
           curl.exe -L -f --retry 3 -sS -o $shaFile $shaUrl
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path $shaFile)) {
@@ -172,14 +196,14 @@ jobs:
           if ($sizeMB -lt 20) {
             throw "MinGW 包体积异常（$([math]::Round($sizeMB,1)) MB），可能下载不完整"
           }
-          Write-Warning "上游未提供 .sha256 文件，已通过体积检查（$([math]::Round($sizeMB,1)) MB）"
+          Write-Warning "上游未提供 SHA256，已通过体积检查（$([math]::Round($sizeMB,1)) MB）"
         }
 
         # 工具目录跟随 MINGW_ID，不再写死 mingw1440_64
         $tools = "$env:QT_ROOT\Tools\$env:MINGW_ID"
         if (Test-Path $tools) { Remove-Item $tools -Recurse -Force -ErrorAction SilentlyContinue }
         New-Item -ItemType Directory -Force -Path $tools | Out-Null
-        7z x $pkg "-o$tools" -y | Out-Null
+        7z x $pkg "-o$tools" -y -mmt=on | Out-Null
 
         # 不假设 7z 包内层级，递归定位 gcc.exe 所在 bin 目录
         $gcc = Get-ChildItem -Path $tools -Filter gcc.exe -Recurse -File | Select-Object -First 1
@@ -228,7 +252,7 @@ jobs:
         if ($actual -ne $expected) { throw "Qt 源码包 SHA256 校验失败：实际 $actual，期望 $expected" }
         Write-Host "Qt 源码包 SHA256 校验通过"
 
-        7z x $zip "-o$srcRoot" -y | Out-Null
+        7z x $zip "-o$srcRoot" -y -mmt=on | Out-Null
 
         # 动态探测解压后的源码顶层目录，交给 cmd
         $src = Get-ChildItem -Directory -Path $srcRoot |
@@ -251,7 +275,7 @@ jobs:
         if (-not (Test-Path "$install\bin\moc.exe") -or -not (Test-Path "$install\lib\cmake\Qt6\Qt6Config.cmake")) {
           throw "安装目录缺少 moc.exe 或 Qt6Config.cmake，编译可能未成功"
         }
-        7z a $artifact $install -mx=9
+        7z a $artifact $install -mx=9 -mmt=on
         (Get-FileHash $artifact -Algorithm SHA256).Hash.ToLower() + "  $artifact" |
           Out-File -FilePath "$artifact.sha256" -Encoding utf8
 
